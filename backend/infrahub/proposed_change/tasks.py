@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import os
 import sys
 from enum import IntFlag
@@ -33,16 +34,22 @@ from infrahub.context import InfrahubContext  # noqa: TC001  needed for prefect 
 from infrahub.core import registry
 from infrahub.core.branch import Branch
 from infrahub.core.branch.tasks import merge_branch
+from infrahub.core.diff.merger.merger import DiffMerger
+from infrahub.core.diff.merger.serializer import DiffMergeSerializer
+from infrahub.graphql.mutations.models import BranchCreateModel
 from infrahub.core.constants import (
     CheckType,
+    DiffAction,
     GeneratorInstanceStatus,
     InfrahubKind,
     RepositoryInternalStatus,
     ValidatorConclusion,
 )
 from infrahub.core.diff.coordinator import DiffCoordinator
+from infrahub.core.diff.query.merge import DiffMergeMetadataQuery
+from infrahub.core.diff.repository.repository import DiffRepository
 from infrahub.core.diff.model.diff import DiffElementType, SchemaConflict
-from infrahub.core.diff.model.path import NodeDiffFieldSummary
+from infrahub.core.diff.model.path import NodeDiffFieldSummary, EnrichedDiffRoot
 from infrahub.core.integrity.object_conflict.conflict_recorder import ObjectConflictValidatorRecorder
 from infrahub.core.manager import NodeManager
 from infrahub.core.protocols import CoreDataCheck, CoreValidator
@@ -91,7 +98,7 @@ from infrahub.proposed_change.models import (
 )
 from infrahub.pytest_plugin import InfrahubBackendPlugin
 from infrahub.validators.tasks import start_validator
-from infrahub.workers.dependencies import get_cache, get_client, get_database, get_event_service, get_workflow
+from infrahub.workers.dependencies import get_cache, get_client, get_database, get_event_service, get_workflow, get_component
 from infrahub.workflows.catalogue import (
     GIT_REPOSITORIES_CHECK_ARTIFACT_CREATE,
     GIT_REPOSITORY_INTERNAL_CHECKS_TRIGGER,
@@ -107,6 +114,7 @@ from infrahub.workflows.catalogue import (
     RUN_GENERATOR_AS_CHECK,
 )
 from infrahub.workflows.utils import add_tags
+from infrahub.core.branch.creator import BranchCreator
 
 from .branch_diff import get_diff_summary_cache, get_modified_kinds
 from .checker import verify_proposed_change_is_mergeable
@@ -275,6 +283,176 @@ async def merge_proposed_change(
         return Completed(message="proposed change merged successfully")
 
 
+def invert_enriched_diff(diff: EnrichedDiffRoot) -> EnrichedDiffRoot:
+    inverted = deepcopy(diff)
+
+    for node in inverted.nodes:
+        original_node_action = node.action
+        node.action = _invert_action(original_node_action)
+
+        for attr in node.attributes:
+            attr.action = _invert_action(attr.action)
+            for prop in attr.properties:
+                prop.action = _invert_action(prop.action)
+                prop.previous_value, prop.new_value = prop.new_value, prop.previous_value
+
+        for rel in node.relationships:
+            rel.action = _invert_action(rel.action)
+            for element in rel.relationships:
+                element.action = _invert_action(element.action)
+                for prop in element.properties:
+                    prop.action = _invert_action(prop.action)
+                    prop.previous_value, prop.new_value = prop.new_value, prop.previous_value
+
+    return inverted
+
+
+def _invert_action(action: DiffAction) -> DiffAction:
+    if action == DiffAction.ADDED:
+        return DiffAction.REMOVED
+    if action == DiffAction.REMOVED:
+        return DiffAction.ADDED
+    return action
+
+
+@flow(
+    name="proposed-change-rollback",
+    flow_run_name="Rollback proposed change {proposed_change_id}",
+    description="Rollback a given proposed change.",
+)
+async def rollback_proposed_change(
+    proposed_change_id: str,
+    context: InfrahubContext,
+) -> State:
+    log = get_run_logger()
+    await add_tags(nodes=[proposed_change_id])
+    database = await get_database()
+
+    async with database.start_session() as db:
+        proposed_change = await registry.manager.get_one(
+            db=db,
+            id=proposed_change_id,
+            kind=InternalCoreProposedChange,
+            raise_on_error=True,
+            prefetch_relationships=True,
+        )
+
+        if proposed_change.state.value.value != ProposedChangeState.MERGED.value:
+            return Failed(
+                message=f"Proposed change {proposed_change_id} is not merged (state={proposed_change.state.value.value})"
+            )
+
+        # 1. Get the latest frozen diff
+        component_registry = get_component_registry()
+        main_branch = await Branch.get_by_name(db=db, name=registry.default_branch)
+        diff_repository = await component_registry.get_component(DiffRepository, db=db, branch=main_branch)
+
+        diff_roots = await diff_repository.get_roots_metadata(
+            proposed_change_id=proposed_change_id,
+            exclude_merged=False,
+        )
+        if not diff_roots:
+            return Failed(message=f"No diff found for proposed change {proposed_change_id}")
+
+        diff_roots.sort(key=lambda x: x.to_time, reverse=True)
+        latest_diff_root_metadata = diff_roots[0]
+        latest_diff = await diff_repository.get_one(
+            diff_branch_name=latest_diff_root_metadata.diff_branch_name, diff_id=latest_diff_root_metadata.uuid
+        )
+
+        # 2. Create the revert branch
+        revert_branch_name = f"revert-{proposed_change_id}"
+        branch_create_model = BranchCreateModel(
+            name=revert_branch_name,
+            origin_branch=registry.default_branch,
+            description=f"Rollback of proposed change {proposed_change_id}",
+            sync_with_git=False,
+        )
+
+        component = await get_component()
+        event_service = await get_event_service()
+        workflow = get_workflow()
+
+        creator = BranchCreator(
+            db=db,
+            lock_registry=lock.registry,
+            component=component,
+            event_service=event_service,
+            workflow=workflow,
+        )
+        await creator.create(model=branch_create_model, context=context)
+        revert_branch = await Branch.get_by_name(db=db, name=revert_branch_name)
+
+        # 3. Conflict detection
+        # We consider a conflict if a node affected by the merge has been modified or deleted since.
+        # The merge time is approximately the last update time of the proposed change itself.
+        merge_time = Timestamp(proposed_change.updated_at)
+        for diff_node in latest_diff.nodes:
+            node = await NodeManager.get_one(db=db, id=diff_node.uuid, branch=revert_branch, raise_on_error=False)
+            if diff_node.action == DiffAction.REMOVED:
+                if node:
+                    return Failed(
+                        message=f"Conflict: Node {diff_node.uuid} was re-added after being removed by the merge."
+                    )
+            else:
+                if not node:
+                    return Failed(message=f"Conflict: Node {diff_node.uuid} was deleted after the merge.")
+                if Timestamp(node.updated_at) > merge_time:
+                    return Failed(
+                        message=f"Conflict: Node {diff_node.uuid} ({node.get_kind()}) has been modified since the merge (node updated at {node.updated_at}, merge at {merge_time.to_string()})."
+                    )
+
+        # 4. Invert and apply the diff
+        inverted_diff = invert_enriched_diff(latest_diff)
+
+        serializer = DiffMergeSerializer(db=db, max_batch_size=500)
+        merger = DiffMerger(
+            db=db,
+            source_branch=revert_branch,
+            destination_branch=revert_branch,
+            diff_repository=diff_repository,
+            serializer=serializer,
+        )
+
+        revert_at = Timestamp()
+
+        batch_num = 0
+        migrated_kinds_id_map = {}
+        for n in inverted_diff.nodes:
+            if n.is_node_kind_migration:
+                migrated_kinds_id_map[n.uuid] = n.identifier.db_id
+
+        async for node_diff_dicts, property_diff_dicts in serializer.serialize_diff(diff=inverted_diff):
+            if node_diff_dicts:
+                await merger._merge_nodes(
+                    at=revert_at, node_diff_dicts=node_diff_dicts, migrated_kinds_id_map=migrated_kinds_id_map
+                )
+            if property_diff_dicts:
+                await merger._merge_properties(
+                    at=revert_at,
+                    property_diff_dicts=property_diff_dicts,
+                    migrated_kinds_id_map=migrated_kinds_id_map,
+                )
+            batch_num += 1
+
+        # 5. Update metadata
+        affected_node_uuids = [n.uuid for n in inverted_diff.nodes]
+        if affected_node_uuids:
+            for i in range(0, len(affected_node_uuids), 500):
+                batch_uuids = affected_node_uuids[i : i + 500]
+                metadata_query = await DiffMergeMetadataQuery.init(
+                    db=db,
+                    branch=revert_branch,
+                    at=revert_at,
+                    target_branch=revert_branch,
+                    node_uuids=batch_uuids,
+                )
+                await metadata_query.execute(db=db)
+
+        log.info(f"Successfully applied revert of proposed change {proposed_change_id} to branch {revert_branch_name}")
+        return Completed(message=f"Rollback branch {revert_branch_name} created successfully")
+
+
 @flow(
     name="proposed-changes-cancel-branch",
     flow_run_name="Cancel all proposed change associated with branch {branch_name}",
@@ -291,14 +469,17 @@ async def cancel_proposed_changes_branch(branch_name: str) -> None:
         state__value=ProposedChangeState.OPEN.value,
         source_branch__value=branch_name,
     )
+    proposed_changed_opened_nodes = [await registry.manager.get_one(db=await get_database(), id=pc.id, kind=InternalCoreProposedChange) for pc in proposed_changed_opened]
+
     proposed_changed_closed = await client.filters(
         kind=CoreProposedChange,
         include=["id", "source_branch"],
         state__value=ProposedChangeState.CLOSED.value,
         source_branch__value=branch_name,
     )
+    proposed_changed_closed_nodes = [await registry.manager.get_one(db=await get_database(), id=pc.id, kind=InternalCoreProposedChange) for pc in proposed_changed_closed]
 
-    for proposed_change in proposed_changed_opened + proposed_changed_closed:
+    for proposed_change in proposed_changed_opened_nodes + proposed_changed_closed_nodes:
         await cancel_proposed_change(proposed_change=proposed_change, client=get_client())
 
 
@@ -320,8 +501,8 @@ async def run_proposed_change_data_integrity_check(model: RequestProposedChangeD
 
     database = await get_database()
     async with database.start_session() as dbs:
-        destination_branch = await registry.get_branch(db=dbs, branch=model.destination_branch)
-        source_branch = await registry.get_branch(db=dbs, branch=model.source_branch)
+        destination_branch = await Branch.get_by_name(db=dbs, name=model.destination_branch)
+        source_branch = await Branch.get_by_name(db=dbs, name=model.source_branch)
         component_registry = get_component_registry()
 
         diff_coordinator = await component_registry.get_component(DiffCoordinator, db=dbs, branch=source_branch)
@@ -490,10 +671,10 @@ async def run_proposed_change_schema_integrity_check(model: RequestProposedChang
     # ----------------------------------------------------------
     # Validate if the new schema is valid with the content of the database
     # ----------------------------------------------------------
-    source_branch = registry.get_branch_from_registry(branch=model.source_branch)
+    source_branch = Branch.get_by_name(db=await get_database(), name=model.source_branch)
     responses = await schema_validate_migrations(
         message=SchemaValidateMigrationData(
-            branch=source_branch, schema_branch=candidate_schema, constraints=list(constraints)
+            branch=await source_branch, schema_branch=candidate_schema, constraints=list(constraints)
         )
     )
 
@@ -742,7 +923,7 @@ async def validate_artifacts_generation(model: RequestArtifactDefinitionCheck, c
     repository = model.branch_diff.get_repository(repository_id=model.artifact_definition.repository_id)
 
     source_schema_branch = registry.schema.get_schema_branch(name=model.source_branch)
-    source_branch = registry.get_branch_from_registry(branch=model.source_branch)
+    source_branch = await Branch.get_by_name(db=await get_database(), name=model.source_branch)
 
     graphql_params = await prepare_graphql_params(db=await get_database(), branch=model.source_branch)
     query_analyzer = InfrahubGraphQLQueryAnalyzer(
@@ -1067,7 +1248,7 @@ async def request_generator_definition_check(model: RequestGeneratorDefinitionCh
         existing_validator = relationship.peer
         if (
             existing_validator.typename == InfrahubKind.GENERATORVALIDATOR
-            and existing_validator.definition.id == model.generator_definition.definition_id
+            and existing_validator.definition.id == model.artifact_definition.definition_id
         ):
             previous_validator = existing_validator
 
@@ -1221,8 +1402,8 @@ async def run_proposed_change_pipeline(model: RequestProposedChangePipeline, con
 
     database = await get_database()
     async with database.start_session() as dbs:
-        destination_branch = await registry.get_branch(db=dbs, branch=model.destination_branch)
-        source_branch = await registry.get_branch(db=dbs, branch=model.source_branch)
+        destination_branch = await Branch.get_by_name(db=dbs, name=model.destination_branch)
+        source_branch = await Branch.get_by_name(db=dbs, name=model.source_branch)
         component_registry = get_component_registry()
         diff_coordinator = await component_registry.get_component(DiffCoordinator, db=dbs, branch=source_branch)
         diff_coordinator.set_logger(get_run_logger())

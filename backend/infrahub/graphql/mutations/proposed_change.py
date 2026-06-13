@@ -37,7 +37,11 @@ from infrahub.proposed_change.approval_revoker import do_revoke_approvals_on_upd
 from infrahub.proposed_change.constants import ProposedChangeApprovalDecision, ProposedChangeState
 from infrahub.proposed_change.models import RequestProposedChangePipeline
 from infrahub.workers.dependencies import get_event_service
-from infrahub.workflows.catalogue import PROPOSED_CHANGE_MERGE, REQUEST_PROPOSED_CHANGE_PIPELINE
+from infrahub.workflows.catalogue import (
+    PROPOSED_CHANGE_MERGE,
+    PROPOSED_CHANGE_ROLLBACK,
+    REQUEST_PROPOSED_CHANGE_PIPELINE,
+)
 
 from ...core.node.lock_utils import build_object_lock_name
 from .main import InfrahubMutationOptions
@@ -498,6 +502,70 @@ class ProposedChangeMerge(Mutation):
                 parameters={
                     "proposed_change_id": proposed_change.id,
                     "proposed_change_name": proposed_change.name.value,
+                },
+            )
+            task = {"id": workflow.id}
+
+        return cls(ok=True, task=task)
+
+
+class ProposedChangeRollbackInput(InputObjectType):
+    id = String(required=True)
+
+
+class ProposedChangeRollback(Mutation):
+    class Arguments:
+        data = ProposedChangeRollbackInput(required=True)
+        wait_until_completion = Boolean(required=False)
+
+    ok = Boolean()
+    task = Field(TaskInfo, required=False)
+
+    @classmethod
+    async def mutate(
+        cls,
+        root: dict,  # noqa: ARG003
+        info: GraphQLResolveInfo,
+        data: dict[str, Any],
+        wait_until_completion: bool = True,
+    ) -> ProposedChangeRollback:
+        graphql_context: GraphqlContext = info.context
+        if graphql_context.account_session:
+            try:
+                graphql_context.active_permissions.raise_for_permission(
+                    permission=GlobalPermission(
+                        action=GlobalPermissions.MERGE_PROPOSED_CHANGE.value,
+                        decision=PermissionDecision.ALLOW_ALL.value,
+                    )
+                )
+            except PermissionDeniedError as exc:
+                raise ValidationError(str(exc)) from exc
+
+        graphql_context.branch = await registry.get_branch(db=graphql_context.db, branch=registry.default_branch)
+        task: dict | None = None
+
+        identifier = data.get("id", "")
+        proposed_change = await NodeManager.get_one(
+            id=identifier, kind=InfrahubKind.PROPOSEDCHANGE, db=graphql_context.db, raise_on_error=True
+        )
+        state = ProposedChangeState(proposed_change.state.value.value)
+        if state != ProposedChangeState.MERGED:
+            raise ValidationError("Only merged proposed change can be rollbacked")
+
+        if wait_until_completion:
+            await graphql_context.service.workflow.execute_workflow(
+                workflow=PROPOSED_CHANGE_ROLLBACK,
+                context=graphql_context.get_context(),
+                parameters={
+                    "proposed_change_id": proposed_change.id,
+                },
+            )
+        else:
+            workflow = await graphql_context.service.workflow.submit_workflow(
+                workflow=PROPOSED_CHANGE_ROLLBACK,
+                context=graphql_context.get_context(),
+                parameters={
+                    "proposed_change_id": proposed_change.id,
                 },
             )
             task = {"id": workflow.id}
